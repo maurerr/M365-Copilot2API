@@ -78,6 +78,14 @@ if (-not $node) { $node = 'node' }
 $script = @'
 
 $ErrorActionPreference = 'Stop'
+# The host shell may export HTTP(S)_PROXY for internet access. A proxy cannot
+# reach the loopback gateway and would turn every local request into a 502, so
+# strip proxy vars and pin the loopback hosts as no-proxy for all agents.
+foreach ($pv in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy') {
+    Remove-Item "Env:$pv" -ErrorAction SilentlyContinue
+}
+$env:NO_PROXY = '127.0.0.1,localhost'
+$env:no_proxy = '127.0.0.1,localhost'
 $harness = $env:OC_HARNESS
 $agent = $env:OC_AGENT
 $work = $env:OC_WORKDIR

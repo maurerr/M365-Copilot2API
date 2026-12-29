@@ -14,6 +14,35 @@ import (
 
 var ErrOffensiveContent = errors.New("upstream content policy flagged as offensive")
 
+const modelNotEntitledCode = "model_not_entitled"
+
+func modelEntitlementNotice(err error) (string, bool) {
+	var entitlement *chathub.ModelEntitlementError
+	if errors.As(err, &entitlement) {
+		if notice := strings.TrimSpace(entitlement.Notice); notice != "" {
+			return notice, true
+		}
+	}
+	if errors.Is(err, chathub.ErrModelNotEntitled) {
+		return "the requested model is not available for this account's license", true
+	}
+	return "", false
+}
+
+// modelEntitlementMessage keeps the upstream notice but names the model the
+// caller asked for, so a 403 is actionable from the response alone.
+func modelEntitlementMessage(err error, model string) (string, bool) {
+	notice, ok := modelEntitlementNotice(err)
+	if !ok {
+		return "", false
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return notice, true
+	}
+	return fmt.Sprintf("model %q: %s", model, notice), true
+}
+
 func logOAuthError(stage string, err error) {
 	var oauthErr *auth.OAuthError
 	if errors.As(err, &oauthErr) {
@@ -33,6 +62,9 @@ func upstreamError(err error) string {
 		return "upstream request failed"
 	}
 	log.Printf("upstream request failed: %v", err)
+	if notice, ok := modelEntitlementNotice(err); ok {
+		return notice
+	}
 
 	var dialErr *chathub.DialError
 	if errors.As(err, &dialErr) && dialErr.Kind != "" {
@@ -91,6 +123,9 @@ func upstreamError(err error) string {
 // rate limits stay 429 (with Retry-After when known), auth failures become 401,
 // everything else is 502. Unknown upstream failures must never leak internals.
 func upstreamStatus(err error) int {
+	if errors.Is(err, chathub.ErrModelNotEntitled) {
+		return http.StatusForbidden
+	}
 	if errors.Is(err, chathub.ErrOffensiveContent) {
 		return http.StatusServiceUnavailable
 	}
@@ -168,11 +203,19 @@ func applyM365Headers(w http.ResponseWriter, err error, accountID string) {
 }
 
 func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID string) {
+	writeUpstreamErrorWithAccountForModel(w, err, accountID, "")
+}
+
+func writeUpstreamErrorWithAccountForModel(w http.ResponseWriter, err error, accountID, model string) {
 	applyM365Headers(w, err, accountID)
 	if retry := RetryAfterSeconds(err); retry > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 	}
 	status := upstreamStatus(err)
+	if notice, ok := modelEntitlementMessage(err, model); ok {
+		writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
+		return
+	}
 	if status == http.StatusTooManyRequests {
 		if w.Header().Get("Retry-After") == "" {
 			w.Header().Set("Retry-After", "30")
@@ -251,11 +294,19 @@ func ClassifyErrorCode(code string) ErrorCategory {
 // writeUpstreamError renders a failed upstream call as an HTTP response,
 // surfacing the Retry-After hint for rate limits so clients can back off.
 func writeUpstreamError(w http.ResponseWriter, err error) {
+	writeUpstreamErrorForModel(w, err, "")
+}
+
+func writeUpstreamErrorForModel(w http.ResponseWriter, err error, model string) {
 	applyM365Headers(w, err, "")
 	if retry := RetryAfterSeconds(err); retry > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 	}
 	status := upstreamStatus(err)
+	if notice, ok := modelEntitlementMessage(err, model); ok {
+		writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
+		return
+	}
 	if status == http.StatusTooManyRequests {
 		if w.Header().Get("Retry-After") == "" {
 			w.Header().Set("Retry-After", "30")

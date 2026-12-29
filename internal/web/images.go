@@ -123,21 +123,22 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, chathub.Request{Text: prompt, Tone: "magic", Attachments: b.Attachments, LicenseType: s.settings.get().LicenseType, Scenario: s.settings.get().Scenario, FeatureFlags: s.featureFlags()})
 	if err != nil {
-		writeUpstreamError(w, err)
+		writeUpstreamErrorForModel(w, err, model)
 		return
 	}
-	log.Printf("[image-gen] conversation=%s images=%d text_len=%d events=%d raw_len=%d", res.ConversationID, len(res.Images), len(res.Text), len(res.Events), len(res.RawResult))
-	if len(res.Images) == 0 {
+	images := res.ImageURLs()
+	log.Printf("[image-gen] conversation=%s images=%d text_len=%d events=%d raw_len=%d", res.ConversationID, len(images), len(res.Text), len(res.Events), len(res.RawResult))
+	if len(images) == 0 {
 		if urls := extractImageURLs(res.RawResult); len(urls) > 0 {
-			res.Images = urls
+			images = urls
 		}
 	}
-	if len(res.Images) == 0 {
+	if len(images) == 0 {
 		if urls := extractImageURLs(res.Text); len(urls) > 0 {
-			res.Images = urls
+			images = urls
 		}
 	}
-	if len(res.Images) == 0 {
+	if len(images) == 0 {
 		refusalText := strings.Join([]string{res.Text, res.RawResult}, "\n")
 		if isImageQuotaRefusal(refusalText) {
 			w.Header().Set("Retry-After", "86400")
@@ -155,13 +156,12 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 				rawPreview = rawPreview[:500]
 			}
 		}
-		debug := map[string]any{"text": textPreview, "raw_len": len(res.RawResult), "events": len(res.Events), "images": res.Images, "raw_preview": rawPreview}
+		debug := map[string]any{"text": textPreview, "raw_len": len(res.RawResult), "events": len(res.Events), "images": images, "raw_preview": rawPreview}
 		b, _ := json.Marshal(debug)
 		log.Printf("[image-gen-debug] %s", string(b))
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "upstream returned no image resource")
 		return
 	}
-	images := res.Images
 	if len(images) > b.N {
 		images = images[:b.N]
 	}

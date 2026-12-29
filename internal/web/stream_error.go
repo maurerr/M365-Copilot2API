@@ -20,6 +20,8 @@ func streamErrorCode(err error) string {
 	switch {
 	case errors.Is(err, chathub.ErrRateLimitNotice):
 		return "rate_limit_exceeded"
+	case errors.Is(err, chathub.ErrModelNotEntitled):
+		return modelNotEntitledCode
 	case errors.Is(err, chathub.ErrOffensiveContent):
 		return "content_policy_violation"
 	case errors.Is(err, chathub.ErrImageLimit):
@@ -53,8 +55,17 @@ func streamErrorCode(err error) string {
 // sseUpstreamError writes the mid-stream failure frame followed by [DONE].
 // It is only safe to call once the SSE body has been committed; before that the
 // caller should return a real HTTP status instead.
-func sseUpstreamError(r *http.Request, flusher http.Flusher, err error) string {
-	msg := upstreamError(err)
+func sseUpstreamError(r *http.Request, flusher http.Flusher, err error, models ...string) string {
+	model := ""
+	if len(models) > 0 {
+		model = models[0]
+	}
+	msg := ""
+	if m, ok := modelEntitlementMessage(err, model); ok {
+		msg = m
+	} else {
+		msg = upstreamError(err)
+	}
 	if IsRateLimited(err) {
 		msg = "upstream is rate limiting; try again shortly"
 	}

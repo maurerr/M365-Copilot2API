@@ -1,6 +1,7 @@
 package chathub
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -33,6 +34,22 @@ var ErrImageLimit = errors.New("upstream image generation daily limit reached")
 
 var ErrOffensiveContent = errors.New("upstream content policy flagged as offensive")
 
+// ErrModelNotEntitled identifies the human-readable notice ChatHub sends when
+// the account's license does not include the requested model. It arrives on the
+// text channel as a normal assistant message, so callers must not treat it as a
+// successful answer.
+var ErrModelNotEntitled = errors.New("upstream model entitlement notice")
+
+// ModelEntitlementError carries the exact upstream notice so the web layer can
+// return it verbatim while still matching ErrModelNotEntitled with errors.Is.
+type ModelEntitlementError struct {
+	Notice string
+}
+
+func (e *ModelEntitlementError) Error() string { return e.Notice }
+
+func (e *ModelEntitlementError) Is(target error) bool { return target == ErrModelNotEntitled }
+
 var ErrFirstTokenTimeout = errors.New("upstream first text token timeout")
 
 var contentPolicyPatterns = []string{
@@ -64,6 +81,96 @@ func IsContentPolicyBlock(text string) bool {
 		}
 	}
 	return false
+}
+
+var entitlementKeywords = []string{
+	"requires a premium license",
+	"requires premium license",
+	"not available with your current license",
+	"isn't available with your current license",
+	"unavailable with your current license",
+	"not available under your current license",
+	"isn't available under your current license",
+	"unavailable under your current license",
+}
+
+var entitlementContinuations = []string{
+	"to use this model",
+	"to use it",
+	"to use",
+	"to access this model",
+	"to access it",
+	"for this model",
+	"for this feature",
+}
+
+var entitlementRetryPhrases = []string{
+	"choose another model and try again",
+	"choose a different model and try again",
+	"select another model and try again",
+	"try again with another model",
+	"try another model",
+	"switch to another model",
+	"switch models",
+	"use another model",
+	"use a different model",
+}
+
+// entitlementNotice reports whether text is a ChatHub license notice rather
+// than an ordinary answer that happens to mention one. It accepts the observed
+// notices and close wording variants, but only when the notice is the whole
+// response: the matched clause may be followed by punctuation, a short
+// "to use this model"-style continuation, and an optional retry instruction.
+// A real answer that quotes the notice or explains it therefore does not match.
+func entitlementNotice(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len(trimmed) > 300 {
+		return "", false
+	}
+	low := strings.ToLower(trimmed)
+	idx, phrase := -1, ""
+	for _, kw := range entitlementKeywords {
+		if i := strings.Index(low, kw); i >= 0 && (idx < 0 || i < idx) {
+			idx, phrase = i, kw
+		}
+	}
+	if idx < 0 || idx > 40 {
+		return "", false
+	}
+	rest := strings.TrimSpace(trimmed[idx+len(phrase):])
+	rest = strings.TrimLeft(rest, " \t\r\n.,;:!?-—")
+	for {
+		removed := false
+		for _, cont := range entitlementContinuations {
+			if strings.HasPrefix(strings.ToLower(rest), cont) {
+				rest = strings.TrimSpace(rest[len(cont):])
+				rest = strings.TrimLeft(rest, " \t\r\n.,;:!?-—")
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			break
+		}
+	}
+	if rest == "" {
+		return trimmed, true
+	}
+	restLow := strings.ToLower(strings.TrimSpace(rest))
+	restLow = strings.TrimRight(restLow, " \t\r\n.,;:!?")
+	for _, retry := range entitlementRetryPhrases {
+		if restLow == retry || (len(restLow) >= 5 && strings.HasPrefix(retry, restLow)) {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
+func entitlementError(text string) error {
+	if notice, ok := entitlementNotice(text); ok {
+		return &ModelEntitlementError{Notice: notice}
+	}
+	return nil
 }
 
 // DialError carries the HTTP status and optional Retry-After from a failed
@@ -180,12 +287,82 @@ func minInt(a, b int) int {
 const (
 	rs          = "\x1e"
 	defaultTone = "Magic"
-	wsBase      = "wss://substrate.office.com/m365Copilot/Chathub"
 	// maxAttachments bounds per-request remote downloads: each image is
 	// base64-encoded and held in memory alongside the multipart body.
 	maxAttachments   = 10
 	maxAttachmentMiB = 10
+
+	// firstReadRetryWindow bounds how long after the payload write a first-read
+	// failure may still be blamed on a pooled socket whose peer had already sent
+	// FIN: the kernel write buffer accepts the payload, so the write succeeds and
+	// only the first read fails. Upstream that is alive answers far sooner.
+	firstReadRetryWindow = 2 * time.Second
+	// Retry connections get tighter deadlines than the primary one so a dead
+	// pooled socket cannot stretch a single request by tens of seconds.
+	retryWriteTimeout = 5 * time.Second
+	retryReadTimeout  = 15 * time.Second
 )
+
+// deadlineFor clamps a relative timeout to the request context deadline.
+func deadlineFor(ctx context.Context, d time.Duration) time.Time {
+	t := time.Now().Add(d)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(t) {
+		return dl
+	}
+	return t
+}
+
+// classifyDialFailure keeps the upstream HTTP status classification so the web
+// layer can still fail over to another account on 429/401/403/503.
+func classifyDialFailure(resp *http.Response, err error) *DialError {
+	if resp != nil {
+		switch resp.StatusCode {
+		case 429, 401, 403, 503:
+			retryAfter := 0
+			if v, _ := strconv.Atoi(resp.Header.Get("Retry-After")); v > 0 {
+				retryAfter = v
+			}
+			log.Printf("chathub ws_dial %d Retry-After=%d", resp.StatusCode, retryAfter)
+			kind := ""
+			switch resp.StatusCode {
+			case 429:
+				kind = "QUOTA_429"
+			case 503:
+				kind = "OVERLOAD_503"
+			case 401:
+				kind = "AUTH_EXPIRED_401"
+			case 403:
+				kind = "FORBIDDEN_403"
+			}
+			return &DialError{Status: resp.StatusCode, RetryAfter: retryAfter, Kind: kind, cause: err}
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		return &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
+	}
+	return wrapDialError(err, 0, 0)
+}
+
+// wsHandshake performs the SignalR handshake on conn, mapping a cancelled
+// context to CLIENT_CANCELED on both the send and the receive leg.
+func wsHandshake(conn *websocket.Conn, write func(int, []byte) error) error {
+	if err := write(websocket.TextMessage, []byte(`{"protocol":"json","version":1}`+rs)); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
+		}
+		return &DialError{Status: 0, Kind: "WS_HANDSHAKE", cause: fmt.Errorf("handshake send: %w", err)}
+	}
+	if _, _, err := conn.ReadMessage(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
+		}
+		return &DialError{Status: 0, Kind: "WS_HANDSHAKE", cause: fmt.Errorf("handshake recv: %w", err)}
+	}
+	return nil
+}
+
+// wsBase is a variable so tests can point the client at a local server.
+var wsBase = "wss://substrate.office.com/m365Copilot/Chathub"
 
 // Variants mirrored from the verified browser / Python probe.
 const variants = "EnableMcpServerWidgets,feature.EnableMcpServerWidgets,feature.EnableLuForChatCIQ,feature.enableChatCIQPlugin,EnableRequestPlugins,feature.EnableSensitivityLabels,EnableUnsupportedUrlDetector,feature.IsCustomEngineCopilotEnabled,feature.bizchatfluxv3,feature.enablechatpages,feature.enableCodeCanvas,feature.turnOnDARecommendation,feature.IsStreamingModeInChatRequestEnabled,IncludeSourceAttributionsConcise,SkipPublishEmptyMessage,feature.EnableDeduplicatingSourceAttributions,Enable3PActionProgressMessages,feature.enableClientWebRtc,feature.EnableMeetingRecapOfSeriesMeetingWithCiq,feature.EnableReferencesListCompleteSignal,feature.StorageMessageSplitDisabled,feature.cwcallowedos,feature.disabledisallowedmsgs,feature.enableCitationsForSynthesisData,feature.enableGenerateGraphicArtOptionsSet,cdximagen,feature.EnableUpdatedUXForConfirmationDialog,feature.EnableClientFileURLSupportForOfficeWebPaidCopilot,feature.EnableDesignEditorImageGrounding,feature.EnableDesignerEditor,feature.OfficeWebToHelix,feature.OfficeDesktopToHelix,feature.M365TeamsHubToHelix,feature.OwaHubToHelix,feature.MonarchHubToHelix,feature.Win32OutlookHubToHelix,feature.MacOutlookHubToHelix,Agt_bizchat_enableGpt5ForHelix,feature.EnableImageGenInsufficientTokensThrottled,feature.EnableImageGenSystemCapacityThrottled,feature.EnableConversationShareApis,feature.IsCitationsReferencesOutputEnabled,feature.enableDeltaStreamingForReferences,feature.enableIncludeReferencesInDeltaResponse,feature.enablereferencesforagents,feature.EnableMergingPureDeltas,feature.EnableRemoveStreamingMode,feature.EnableCodeInterpreterConversion,agt_module_attr_enableReferencesForCodeInterpreter,agt_module_enableCodeInterpreterHallucinatedUrlFilter,SingletonEnvOn,cdxenablefccinmainline,EnableComposeWidget,feature.EnableContentApiandDocTypeHtmlInRichAnswers,cdxgrounding_api_v2_rich_web_answers_reference_bottom_force,cdxenablerenderforisocomp,feature.EnableSkipRehydrationForSpeCIdImages,feature.EnablePersonalization,feature.EnableBase64DataInMessageAnnotations,feature.EnableSkipEmittingMessageOnFlush,feature.EnableRemoveEmptySourceAttributions,agt_researcheragent_enableMemoryRead"
@@ -197,29 +374,30 @@ type Account struct {
 }
 
 type Request struct {
-	Text                  string
-	Tone                  string
-	ConversationID        string
-	SessionID             string
-	Attachments           []Attachment
-	Tools                 []Tool
-	ToolChoice            any
-	MCPServerURL          string
-	DisableWebSearch      bool
-	Started               bool
-	ConversationSignature string
-	PreviousMessages      []ContextMessage
-	LicenseType           string
-	Scenario              string
-	ConnectedFederatedIDs []string
-	FeatureFlags          FeatureFlags
-	DisableMemory         bool
-	Locale                string
-	Market                string
-	TimeZone              string
-	TimeZoneOffset        int
-	DeviceOS              string
-	FirstTokenTimeout     time.Duration
+	Text                   string
+	Tone                   string
+	ConversationID         string
+	SessionID              string
+	Attachments            []Attachment
+	Tools                  []Tool
+	ToolChoice             any
+	MCPServerURL           string
+	DisableWebSearch       bool
+	DisableCodeInterpreter bool
+	Started                bool
+	ConversationSignature  string
+	PreviousMessages       []ContextMessage
+	LicenseType            string
+	Scenario               string
+	ConnectedFederatedIDs  []string
+	FeatureFlags           FeatureFlags
+	DisableMemory          bool
+	Locale                 string
+	Market                 string
+	TimeZone               string
+	TimeZoneOffset         int
+	DeviceOS               string
+	FirstTokenTimeout      time.Duration
 }
 
 type FeatureFlags struct {
@@ -272,8 +450,6 @@ type Result struct {
 	SuggestedResponses        []SuggestedResponse
 	RawResult                 string
 	Events                    []json.RawMessage
-	Normalized                []Event
-	Images                    []string
 	Offense                   string
 	Scores                    []Score
 	ConversationTransferToken string
@@ -282,6 +458,49 @@ type Result struct {
 	StorageMessageID          string
 	References                map[string]Reference
 	Timestamps                Timestamps
+
+	// derived holds the event-derived views, which are only needed by a few
+	// endpoints. It is shared by every copy of the Result.
+	derived *derivedEvents
+}
+
+type derivedEvents struct {
+	mu         sync.Mutex
+	normalized []Event
+	normDone   bool
+	images     []string
+	imgDone    bool
+}
+
+// NormalizedEvents returns the semantic view of Events, computed on first use.
+// Callers that never read it skip a full unmarshal of every frame.
+func (r *Result) NormalizedEvents() []Event {
+	d := r.derived
+	if d == nil {
+		return NormalizeEvents(r.Events)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.normDone {
+		d.normalized = NormalizeEvents(r.Events)
+		d.normDone = true
+	}
+	return d.normalized
+}
+
+// ImageURLs returns the image URLs found in Events, computed on first use.
+func (r *Result) ImageURLs() []string {
+	d := r.derived
+	if d == nil {
+		return imageURLs(r.Events)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.imgDone {
+		d.images = imageURLs(r.Events)
+		d.imgDone = true
+	}
+	return d.images
 }
 
 type SuggestedResponse struct {
@@ -316,6 +535,16 @@ type Client struct {
 	Dialer     *websocket.Dialer
 	Pool       *ConnPool
 	Trace      func(map[string]any)
+	// WSBase overrides the production ChatHub websocket endpoint. It is empty
+	// in normal use; tests point it at a local server.
+	WSBase string
+}
+
+func (c *Client) wsBase() string {
+	if c != nil && c.WSBase != "" {
+		return c.WSBase
+	}
+	return wsBase
 }
 
 func NewClient() *Client {
@@ -411,7 +640,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 	}
 	requestID := uuid.NewString()
-	wsURL, err := BuildWSURLWithOptions(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
+	wsURL, err := buildWSURLWithOptions(c.wsBase(), acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
 	if err != nil {
 		return Result{}, err
 	}
@@ -434,10 +663,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			var poolErr error
 			conn, reused, poolErr = c.Pool.Take(ctx, acc.OID, acc.TID, wsURL)
 			if poolErr != nil {
-				if errors.Is(poolErr, context.Canceled) {
-					return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: poolErr}
-				}
-				return Result{}, wrapDialError(poolErr, 0, 0)
+				return Result{}, classifyDialFailure(nil, poolErr)
 			}
 			if reused {
 				go func() {
@@ -456,35 +682,8 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		var resp *http.Response
 		conn, resp, err = c.Dialer.DialContext(ctx, wsURL, c.HTTPHeader.Clone())
 		if err != nil {
-			if resp != nil && (resp.StatusCode == 429 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 503) {
-				retryAfter := 0
-				if v, _ := strconv.Atoi(resp.Header.Get("Retry-After")); v > 0 {
-					retryAfter = v
-				}
-				log.Printf("chathub ws_dial %d Retry-After=%d", resp.StatusCode, retryAfter)
-				kind := ""
-				switch resp.StatusCode {
-				case 429:
-					kind = "QUOTA_429"
-				case 503:
-					kind = "OVERLOAD_503"
-				case 401:
-					kind = "AUTH_EXPIRED_401"
-				case 403:
-					kind = "FORBIDDEN_403"
-				}
-				return Result{}, &DialError{Status: resp.StatusCode, RetryAfter: retryAfter, Kind: kind, cause: err}
-			}
-			if errors.Is(err, context.Canceled) {
-				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
-			}
-			return Result{}, wrapDialError(err, 0, 0)
+			return Result{}, classifyDialFailure(resp, err)
 		}
-	}
-	if reused {
-		log.Printf("chathub timing ws_dial_ms=0 total_ms=%d reused=true (pooled)", time.Since(startedAt).Milliseconds())
-	} else {
-		log.Printf("chathub timing ws_dial_ms=%d total_ms=%d reused=false", time.Since(dialStarted).Milliseconds(), time.Since(startedAt).Milliseconds())
 	}
 	phase = PhaseHandshake
 
@@ -495,18 +694,13 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		return conn.WriteMessage(msgType, data)
 	}
 
-	returnConn := false
-	var readerDone <-chan struct{}
+	// The connection is always closed here. Aborting the reader goroutine
+	// requires a read deadline in the past, and gorilla/websocket keeps a read
+	// error on a connection forever, so a connection used by a request can
+	// never be handed back to the pool: a later reuse would replay the stored
+	// "i/o timeout" immediately. The pool is refilled by Warm instead.
 	defer func() {
-		if returnConn && conn != nil && c.Pool != nil && poolEligible {
-			if readerDone != nil {
-				_ = conn.SetReadDeadline(time.Now())
-				<-readerDone
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			c.Pool.Return(acc.OID, acc.TID, conn)
-		} else if conn != nil {
+		if conn != nil {
 			conn.Close()
 		}
 	}()
@@ -514,32 +708,17 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	phase = PhaseUpload
 	if len(req.Attachments) > 0 {
 		if attachErr := <-attachCh; attachErr != nil {
-			returnConn = false
 			return Result{}, fmt.Errorf("upload attachment: %w", attachErr)
 		}
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
-	_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	readTimeout := 90 * time.Second
+	_ = conn.SetReadDeadline(deadlineFor(ctx, 45*time.Second))
+	_ = conn.SetWriteDeadline(deadlineFor(ctx, 15*time.Second))
 
 	if !reused {
-		if err := wsWrite(websocket.TextMessage, []byte(`{"protocol":"json","version":1}`+rs)); err != nil {
-			returnConn = false
-			if errors.Is(err, context.Canceled) {
-				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
-			}
-			return Result{}, &DialError{Status: 0, Kind: "WS_HANDSHAKE", cause: fmt.Errorf("handshake send: %w", err)}
-		}
-		if _, _, err := conn.ReadMessage(); err != nil {
-			returnConn = false
-			if errors.Is(err, context.Canceled) {
-				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
-			}
-			kind := "WS_HANDSHAKE"
-			if errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
-				kind = "WS_HANDSHAKE"
-			}
-			return Result{}, &DialError{Status: 0, Kind: kind, cause: fmt.Errorf("handshake recv: %w", err)}
+		if herr := wsHandshake(conn, wsWrite); herr != nil {
+			return Result{}, herr
 		}
 	}
 
@@ -557,12 +736,77 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	log.Printf("chathub timing handshake_ms=%d", time.Since(dialStarted).Milliseconds())
 	payloadSentAt := time.Now()
 	ts := Timestamps{RequestSent: payloadSentAt.UTC().Format(time.RFC3339Nano)}
-	if err := wsWrite(websocket.TextMessage, []byte(payload)); err != nil {
-		returnConn = false
-		if errors.Is(err, context.Canceled) {
-			return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
+
+	// retried bounds the whole request to a single retry, shared by the payload
+	// write failure and the first-read failure paths.
+	retried := false
+	redialed := false
+	// producedData flips as soon as anything came back from upstream; from that
+	// point a retry could duplicate a generated answer.
+	producedData := false
+
+	// redial replaces a pooled connection that turned out to be dead with a
+	// brand new one and replays the handshake and the payload.
+	redial := func(reason string) error {
+		log.Printf("chathub pooled connection %s, redialing once oid=%s tid=%s", reason, acc.OID, acc.TID)
+		conn.Close()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: ctx.Err()}
 		}
-		return Result{}, &DialError{Status: 0, Kind: classifyTransportError(err), cause: fmt.Errorf("chat send: %w", err)}
+		fresh, resp, freshErr := c.Pool.DialFresh(ctx, wsURL)
+		if freshErr != nil {
+			return classifyDialFailure(resp, freshErr)
+		}
+		conn = fresh
+		_ = conn.SetReadDeadline(deadlineFor(ctx, retryReadTimeout))
+		_ = conn.SetWriteDeadline(deadlineFor(ctx, retryWriteTimeout))
+		if herr := wsHandshake(conn, wsWrite); herr != nil {
+			return herr
+		}
+		if werr := wsWrite(websocket.TextMessage, []byte(`{"type":6}`+rs)); werr != nil {
+			if errors.Is(werr, context.Canceled) {
+				return &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: werr}
+			}
+			return &DialError{Status: 0, Kind: classifyTransportError(werr), cause: fmt.Errorf("chat send: %w", werr)}
+		}
+		payloadSentAt = time.Now()
+		ts = Timestamps{RequestSent: payloadSentAt.UTC().Format(time.RFC3339Nano)}
+		if werr := wsWrite(websocket.TextMessage, []byte(payload)); werr != nil {
+			if errors.Is(werr, context.Canceled) {
+				return &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: werr}
+			}
+			return &DialError{Status: 0, Kind: classifyTransportError(werr), cause: fmt.Errorf("chat send: %w", werr)}
+		}
+		readTimeout = retryReadTimeout
+		return nil
+	}
+
+	if err := wsWrite(websocket.TextMessage, []byte(payload)); err != nil {
+		// The only safe retry point before any data: a pooled connection that
+		// turns out to be dead before the payload was delivered has sent nothing
+		// upstream, so one retry on a brand new connection cannot duplicate the
+		// answer.
+		if !reused || c.Pool == nil {
+			if errors.Is(err, context.Canceled) {
+				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
+			}
+			return Result{}, &DialError{Status: 0, Kind: classifyTransportError(err), cause: fmt.Errorf("chat send: %w", err)}
+		}
+		retried = true
+		redialed = true
+		c.Pool.noteWriteRetry()
+		if rerr := redial("payload write failed"); rerr != nil {
+			return Result{}, rerr
+		}
+	}
+
+	switch {
+	case redialed:
+		log.Printf("chathub timing ws_dial_ms=%d total_ms=%d reused=false (pooled-then-redialed)", time.Since(dialStarted).Milliseconds(), time.Since(startedAt).Milliseconds())
+	case reused:
+		log.Printf("chathub timing ws_dial_ms=0 total_ms=%d reused=true (pooled)", time.Since(startedAt).Milliseconds())
+	default:
+		log.Printf("chathub timing ws_dial_ms=%d total_ms=%d reused=false", time.Since(dialStarted).Milliseconds(), time.Since(startedAt).Milliseconds())
 	}
 	phase = PhasePayloadSent
 	var firstTokenTimer *time.Timer
@@ -583,6 +827,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		producedData = true
 		if chTrace {
 			log.Printf("[trace:emitDelta] len=%d streamed=%d preview=%q", len(d), streamed.Len()+len(d), truncate(d, 80))
 		}
@@ -665,6 +910,11 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		if imageLimitDetected(snapshot) {
 			return ErrImageLimit
 		}
+		if quickGuard(snapshot) {
+			if err := entitlementError(snapshot); err != nil {
+				return err
+			}
+		}
 		if rateLimited(snapshot) {
 			return ErrRateLimitNotice
 		}
@@ -703,38 +953,46 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		msg []byte
 		err error
 	}
-	readCh := make(chan wsRead, 8)
-	done := make(chan struct{})
-	readStopped := make(chan struct{})
-	readerDone = readStopped
-	defer close(done)
-	go func() {
-		defer close(readStopped)
-		defer close(readCh)
-		for {
-			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-			_, msg, err := conn.ReadMessage()
-			select {
-			case readCh <- wsRead{msg: msg, err: err}:
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
+	var readCh chan wsRead
+	var readerDone chan struct{}
+	defer func() {
+		if readerDone != nil {
+			close(readerDone)
 		}
 	}()
+	// startReader spawns a reader for the connection currently in conn, so a
+	// redial can replace the reader along with the socket.
+	startReader := func() {
+		ch := make(chan wsRead, 8)
+		stop := make(chan struct{})
+		readCh = ch
+		readerDone = stop
+		go func() {
+			defer close(ch)
+			for {
+				_ = conn.SetReadDeadline(deadlineFor(ctx, readTimeout))
+				_, msg, err := conn.ReadMessage()
+				select {
+				case ch <- wsRead{msg: msg, err: err}:
+				case <-stop:
+					return
+				case <-ctx.Done():
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	startReader()
 	for {
 		var read wsRead
 		select {
 		case <-firstTokenTimeout:
-			returnConn = false
 			_ = conn.Close()
 			return Result{}, ErrFirstTokenTimeout
 		case <-ctx.Done():
-			returnConn = false
 			_ = conn.Close()
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: ctx.Err()}
@@ -743,19 +1001,34 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		case r, ok := <-readCh:
 			if !ok {
 				if ctx.Err() != nil {
-					returnConn = false
 					if errors.Is(ctx.Err(), context.Canceled) {
 						return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: ctx.Err()}
 					}
 					return Result{}, &DialError{Status: 0, Kind: "WS_READ_TIMEOUT", cause: ctx.Err()}
 				}
-				returnConn = false
 				return Result{}, fmt.Errorf("ws read before completion: %w", io.ErrUnexpectedEOF)
 			}
 			read = r
 		}
 		if read.err != nil {
-			returnConn = false
+			// A pooled socket whose peer already sent FIN still accepts the
+			// payload into the kernel write buffer, so the write succeeds and
+			// only the first read fails. Nothing has been produced yet and the
+			// failure is immediate, so one redial cannot duplicate an answer.
+			if !producedData && reused && !retried && c.Pool != nil &&
+				time.Since(payloadSentAt) <= firstReadRetryWindow {
+				retried = true
+				redialed = true
+				c.Pool.noteReadRetry()
+				close(readerDone)
+				readerDone = nil
+				if rerr := redial("first read failed immediately after the payload write"); rerr != nil {
+					return Result{}, rerr
+				}
+				log.Printf("chathub timing ws_dial_ms=%d total_ms=%d reused=false (pooled-then-redialed)", time.Since(dialStarted).Milliseconds(), time.Since(startedAt).Milliseconds())
+				startReader()
+				continue
+			}
 			if errors.Is(read.err, context.Canceled) {
 				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: fmt.Errorf("ws read before completion: %w", read.err)}
 			}
@@ -770,19 +1043,19 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			}
 			return Result{}, &DialError{Status: 0, Kind: kind, cause: fmt.Errorf("ws read before completion: %w", read.err)}
 		}
+		producedData = true
 		if !firstServiceResponse {
 			firstServiceResponse = true
 			ts.FirstServiceResponseReceived = time.Now().UTC().Format(time.RFC3339Nano)
 		}
-		for _, part := range strings.Split(string(read.msg), rs) {
-			part = strings.TrimSpace(part)
-			if part == "" {
+		for _, frame := range bytes.Split(read.msg, []byte(rs)) {
+			b := bytes.TrimSpace(frame)
+			if len(b) == 0 {
 				continue
 			}
 			if chTrace {
-				log.Printf("[trace:ws] frame_len=%d preview=%q", len(part), truncate(part, 120))
+				log.Printf("[trace:ws] frame_len=%d preview=%q", len(b), truncate(string(b), 120))
 			}
-			b := []byte(part)
 			events = append(events, json.RawMessage(b))
 			var obj map[string]any
 			if err := json.Unmarshal(b, &obj); err != nil {
@@ -809,7 +1082,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						beforeTools := len(seenStreamTools)
 						for _, ev := range extractToolEvents(arg, seenStreamTools) {
 							if err := onEvent(ev); err != nil {
-								returnConn = false
 								return Result{}, err
 							}
 						}
@@ -822,10 +1094,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						if ev.Kind == "reasoning" {
 							reasoningBuf.WriteString(ev.Text)
 						}
-						ev.Raw = eventRaw(arg)
 						if ev.Kind != "text" && onEvent != nil {
+							ev.Raw = eventRaw(arg)
 							if err := onEvent(ev); err != nil {
-								returnConn = false
 								return Result{}, err
 							}
 						}
@@ -948,7 +1219,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 								// ChatHub often sends the first visible text as a full snapshot,
 								// followed by cursor deltas. Emit only the unseen suffix.
 								if err := emitSnapshot(text); err != nil {
-									returnConn = false
 									return Result{}, err
 								}
 							}
@@ -983,15 +1253,15 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					if res, ok := item["result"].(map[string]any); ok {
 						rawResult, _ = res["value"].(string)
 						if imageLimitDetected(rawResult) {
-							returnConn = false
 							return Result{}, ErrImageLimit
 						}
+						if err := entitlementError(rawResult); err != nil {
+							return Result{}, err
+						}
 						if rateLimited(rawResult) {
-							returnConn = false
 							return Result{}, ErrRateLimitNotice
 						}
 						if contentPolicyDetected(rawResult) {
-							returnConn = false
 							return Result{}, ErrOffensiveContent
 						}
 						if mi, ok := res["meteringInformation"]; ok && mi != nil {
@@ -1000,15 +1270,15 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						if msg, ok := res["message"].(string); ok {
 							final = msg
 							if imageLimitDetected(final) {
-								returnConn = false
 								return Result{}, ErrImageLimit
 							}
+							if err := entitlementError(final); err != nil {
+								return Result{}, err
+							}
 							if rateLimited(final) {
-								returnConn = false
 								return Result{}, ErrRateLimitNotice
 							}
 							if IsContentPolicyBlock(final) {
-								returnConn = false
 								return Result{}, ErrOffensiveContent
 							}
 						}
@@ -1020,7 +1290,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 
 			if int(t) == 3 {
 				if errObj, ok := obj["error"].(map[string]any); ok {
-					returnConn = false
 					return Result{}, fmt.Errorf("chathub completion error: %v", errObj)
 				}
 				phase = PhaseCompleted
@@ -1031,42 +1300,35 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				// handler already rejects notice finals, so this only fires
 				// on frame-order anomalies.
 				if rateLimited(final) {
-					returnConn = false
 					return Result{}, ErrRateLimitNotice
+				}
+				if err := entitlementError(final); err != nil {
+					return Result{}, err
 				}
 				text, ferr := finalizeText(streamed.String(), final, skippedSnapshots, emitDelta)
 				if ferr != nil {
-					returnConn = false
 					return Result{}, ferr
 				}
 				if text == "" {
 					text = strings.Join(deltas, "")
 				}
 				if imageLimitDetected(text) {
-					returnConn = false
 					return Result{}, ErrImageLimit
 				}
+				if err := entitlementError(text); err != nil {
+					return Result{}, err
+				}
 				if rateLimited(text) {
-					returnConn = false
 					return Result{}, ErrRateLimitNotice
 				}
 				if text == "" {
-					returnConn = false
 					return Result{}, ErrEmptyCompletion
 				}
 				if offense != "" {
-					returnConn = false
 					return Result{}, ErrOffensiveContent
 				}
 				if IsContentPolicyBlock(text) {
-					returnConn = false
 					return Result{}, ErrOffensiveContent
-				}
-				// Healthy completion: hand the fresh-request connection back to
-				// the pool instead of closing it. The deferred closer respects
-				// poolEligible so continuation dials are never pooled.
-				if poolEligible {
-					returnConn = true
 				}
 				result := Result{
 					Text:                      text,
@@ -1085,8 +1347,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					References:                references,
 					RawResult:                 rawResult,
 					Events:                    events,
-					Normalized:                NormalizeEvents(events),
-					Images:                    imageURLs(events),
+					derived:                   &derivedEvents{},
 					Timestamps:                ts,
 				}
 				if c.Pool != nil {
@@ -1144,6 +1405,10 @@ func BuildWSURL(acc Account, sessionID, conversationID, requestID, licenseType, 
 }
 
 func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
+	return buildWSURLWithOptions(wsBase, acc, sessionID, conversationID, requestID, licenseType, scenario, disableMemory)
+}
+
+func buildWSURLWithOptions(base string, acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
 	q := url.Values{}
 	q.Set("chatsessionid", requestID)
 	q.Set("clientrequestid", requestID)
@@ -1174,7 +1439,7 @@ func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, li
 
 	// url.Values encodes quotes; probe used safe='",' so keep quotes unescaped-ish.
 	// Gorilla/url will encode " to %22 which MS accepts.
-	u := fmt.Sprintf("%s/%s@%s?%s", wsBase, acc.OID, acc.TID, q.Encode())
+	u := fmt.Sprintf("%s/%s@%s?%s", base, acc.OID, acc.TID, q.Encode())
 	return u, nil
 }
 
@@ -1199,6 +1464,87 @@ func (c *Client) downloadClient() *http.Client {
 			return validateRemoteDownloadURL(req.URL.String())
 		},
 	}
+}
+
+// uploadClient returns the HTTP client used for attachment uploads. Uploads are
+// bounded request/response exchanges, so they get outbound's upload deadline
+// instead of the open-ended streaming client. A Client built around its own
+// HTTP client (bound proxy clients, tests) keeps that client's transport,
+// redirect policy and cookie jar and only gains the deadline, so proxy routing
+// is unchanged.
+func (c *Client) uploadClient() *http.Client {
+	base := c.HTTPClient
+	if base == nil {
+		return outbound.UploadHTTPClient()
+	}
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
+		Timeout:       outbound.UploadClientTimeout,
+	}
+}
+
+const upperHex = "0123456789ABCDEF"
+
+// queryEscapedLen returns len(url.QueryEscape(s)) without building the result.
+// QueryEscape is byte-wise, so streaming the payload in chunks produces exactly
+// the same bytes as escaping the whole string.
+func queryEscapedLen(s string) int {
+	n := len(s)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '-', c == '_', c == '.', c == '~', c == ' ':
+		default:
+			n += 2
+		}
+	}
+	return n
+}
+
+func appendQueryEscaped(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+			dst = append(dst, c)
+		case c == '-', c == '_', c == '.', c == '~':
+			dst = append(dst, c)
+		case c == ' ':
+			dst = append(dst, '+')
+		default:
+			dst = append(dst, '%', upperHex[c>>4], upperHex[c&15])
+		}
+	}
+	return dst
+}
+
+// queryEscapeReader streams url.QueryEscape(s) without materialising it.
+type queryEscapeReader struct {
+	s   string
+	off int
+	buf []byte
+	esc []byte
+}
+
+func (q *queryEscapeReader) Read(p []byte) (int, error) {
+	for len(q.esc) == 0 {
+		if q.off >= len(q.s) {
+			return 0, io.EOF
+		}
+		end := q.off + 32<<10
+		if end > len(q.s) {
+			end = len(q.s)
+		}
+		q.buf = appendQueryEscaped(q.buf[:0], q.s[q.off:end])
+		q.esc = q.buf
+		q.off = end
+	}
+	n := copy(p, q.esc)
+	q.esc = q.esc[n:]
+	return n, nil
 }
 
 func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversationID string, attachments []Attachment) error {
@@ -1251,24 +1597,36 @@ func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversatio
 		if _, err := base64.StdEncoding.DecodeString(encoded); err != nil {
 			return fmt.Errorf("decode image: %w", err)
 		}
-		form := url.Values{}
-		form.Set("scenario", "UploadImage")
-		form.Set("conversationId", conversationID)
+		formHead := "FileBase64=" + url.QueryEscape(imageData[:comma+1])
+		formTail := "&conversationId=" + url.QueryEscape(conversationID) +
+			"&optionsSets=cwcgptvsan" +
+			"&optionsSets=flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch" +
+			"&scenario=UploadImage"
+		if c.Trace != nil {
+			c.Trace(map[string]any{"stage": "upload_start", "index": i, "conversation_id": conversationID, "mime_type": a.MimeType, "base64_length": len(encoded), "token_present": acc.AccessToken != ""})
+		}
 		// The browser sends the complete data URL in FileBase64, including the
 		// media-type prefix. UploadFile accepts this form and returns docId.
 		// Live-verified 2026-08-08: UploadFile rejects multipart bodies
 		// (HTTP 400 InvalidRequest); it requires x-www-form-urlencoded like
 		// PyRIT's httpx client sends.
-		form.Set("FileBase64", imageData)
-		if c.Trace != nil {
-			c.Trace(map[string]any{"stage": "upload_start", "index": i, "conversation_id": conversationID, "mime_type": a.MimeType, "base64_length": len(encoded), "token_present": acc.AccessToken != ""})
+		//
+		// The body is streamed rather than materialised by url.Values.Encode,
+		// which would hold a second copy of the whole base64 payload. Field
+		// order matches Encode's sorted-key output byte for byte.
+		newBody := func() io.Reader {
+			return io.MultiReader(
+				strings.NewReader(formHead),
+				&queryEscapeReader{s: encoded},
+				strings.NewReader(formTail),
+			)
 		}
-		form.Add("optionsSets", "cwcgptvsan")
-		form.Add("optionsSets", "flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch")
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://substrate.office.com/m365Copilot/UploadFile", strings.NewReader(form.Encode()))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://substrate.office.com/m365Copilot/UploadFile", newBody())
 		if err != nil {
 			return err
 		}
+		req.ContentLength = int64(len(formHead) + queryEscapedLen(encoded) + len(formTail))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(newBody()), nil }
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		if acc.AccessToken != "" {
 			req.Header.Set("Authorization", "Bearer "+acc.AccessToken)
@@ -1287,7 +1645,7 @@ func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversatio
 				}
 			}
 		}
-		resp, err := c.HTTPClient.Do(req)
+		resp, err := c.uploadClient().Do(req)
 		if err != nil {
 			log.Printf("[upload] http error: %v", err)
 			continue
@@ -1440,16 +1798,19 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"update_textdoc_response_after_streaming",
 		"deepleo_networking_timeout_10minutes_canmore",
 		"cwc_flux_image",
-		"cwc_code_interpreter",
-		"cwc_code_interpreter_amsfix",
 		"cwcfluxgptv",
 		"flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch",
 		"gptvnorm2048",
-		"cwc_code_interpreter_citation_fix",
-		"code_interpreter_interactive_charts",
-		"cwc_code_interpreter_interactive_charts_inline_image",
-		"code_interpreter_matplotlib_patching",
 		"cwc_fileupload_odb",
+	}
+	if !req.DisableCodeInterpreter {
+		optionsSets = append(optionsSets,
+			"cwc_code_interpreter",
+			"cwc_code_interpreter_amsfix",
+			"cwc_code_interpreter_citation_fix",
+			"code_interpreter_interactive_charts",
+			"cwc_code_interpreter_interactive_charts_inline_image",
+			"code_interpreter_matplotlib_patching")
 	}
 	if req.FeatureFlags.MemoryV2 {
 		optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
@@ -1463,8 +1824,6 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"flux_v3_references_entities",
 		"flux_v3_references_ci",
 		"add_filestore_filetype",
-		"cwc_code_interpreter_citation_sourceannotations",
-		"cdxcwc_code_interpreter_hallucinated_url_filter",
 		"flux_v3_image_gen_enable_dimensions",
 		"flux_v3_image_gen_enable_non_watermarked_storage",
 		"flux_v3_image_gen_enable_icon_dimensions",
@@ -1472,6 +1831,9 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
 		"flux_v3_image_gen_enable_story",
 		"rich_responses")
+	if !req.DisableCodeInterpreter {
+		optionsSets = append(optionsSets, "cwc_code_interpreter_citation_sourceannotations", "cdxcwc_code_interpreter_hallucinated_url_filter")
+	}
 	if req.FeatureFlags.DeepWork {
 		optionsSets = append(optionsSets, "enable_deep_work")
 	}

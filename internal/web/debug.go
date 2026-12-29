@@ -1,13 +1,16 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,10 +33,24 @@ type debugRecord struct {
 	Upstream     any       `json:"upstream"`
 	Gateway      any       `json:"gateway"`
 }
+type debugEntry struct {
+	rec  debugRecord
+	size int
+}
+
 type debugStore struct {
 	mu      sync.RWMutex
-	records []debugRecord
+	entries []debugEntry
+	bytes   int
 	path    string
+
+	writerOnce sync.Once
+	closeOnce  sync.Once
+	queueMu    sync.Mutex
+	queue      chan []byte
+	done       chan struct{}
+	closed     bool
+	dropped    atomic.Uint64
 }
 
 func openDebugStore() *debugStore {
@@ -93,7 +110,7 @@ func debugLevel(status int) string {
 	return "info"
 }
 func debugLevelRank(level string) int {
-	switch level {
+	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
 		return 0
 	case "info":
@@ -107,38 +124,165 @@ func debugLevelRank(level string) int {
 	}
 	return 1
 }
+
+// currentLogLevelRank reports the runtime level. It is initialized from the
+// environment but updated whenever the admin UI saves settings, so the level is
+// no longer frozen at process start.
+func currentLogLevelRank() int {
+	logLevelMu.RLock()
+	defer logLevelMu.RUnlock()
+	return configuredLogLevel
+}
+
+func setLogLevelRank(rank int) {
+	logLevelMu.Lock()
+	configuredLogLevel = rank
+	logLevelMu.Unlock()
+}
+
+func setLogLevel(level string) {
+	setLogLevelRank(debugLevelRank(level))
+}
+
+const (
+	maxDebugRecords     = 500
+	maxDebugStoreBytes  = 32 << 20
+	debugWriteQueueSize = 512
+	debugWriteBatch     = 64
+	debugFlushInterval  = 250 * time.Millisecond
+)
+
 func (d *debugStore) add(r debugRecord) {
-	configured := currentSettings().LogLevel
-	if configured == "silent" || debugLevelRank(r.Level) < debugLevelRank(configured) {
+	configured := currentLogLevelRank()
+	if configured >= debugLevelRank("silent") || debugLevelRank(r.Level) < configured {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.records = append(d.records, r)
-	if len(d.records) > 500 {
-		d.records = d.records[len(d.records)-500:]
+	d.appendRecord(r)
+}
+
+// appendRecord retains the record in memory under a combined record-count and
+// byte budget, then hands the serialized line to a background writer. No file
+// I/O happens while the store lock is held.
+func (d *debugStore) appendRecord(r debugRecord) {
+	line, err := json.Marshal(r)
+	if err != nil {
+		return
 	}
-	if f, e := os.OpenFile(d.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); e == nil {
-		b, _ := json.Marshal(r)
-		_, _ = f.Write(append(b, '\n'))
-		_ = f.Close()
+	size := len(line) + 1
+	d.mu.Lock()
+	if size <= maxDebugStoreBytes {
+		d.entries = append(d.entries, debugEntry{rec: r, size: size})
+		d.bytes += size
+		for len(d.entries) > maxDebugRecords || (d.bytes > maxDebugStoreBytes && len(d.entries) > 0) {
+			d.bytes -= d.entries[0].size
+			d.entries[0] = debugEntry{}
+			d.entries = d.entries[1:]
+		}
+		if len(d.entries) == 0 {
+			d.entries = nil
+		}
+	}
+	d.mu.Unlock()
+	d.enqueue(append(line, '\n'))
+}
+
+func (d *debugStore) enqueue(line []byte) {
+	d.writerOnce.Do(func() {
+		d.queue = make(chan []byte, debugWriteQueueSize)
+		d.done = make(chan struct{})
+		go d.writeLoop(d.queue)
+	})
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	if d.closed {
+		return
+	}
+	select {
+	case d.queue <- line:
+	default:
+		n := d.dropped.Add(1)
+		if n == 1 || n%1000 == 0 {
+			log.Printf("[debug-log] writer queue full; dropped=%d lines", n)
+		}
 	}
 }
+
+func (d *debugStore) writeLoop(queue chan []byte) {
+	defer close(d.done)
+	ticker := time.NewTicker(debugFlushInterval)
+	defer ticker.Stop()
+	batch := make([][]byte, 0, debugWriteBatch)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		d.writeBatch(batch)
+		batch = batch[:0]
+	}
+	for {
+		select {
+		case line, ok := <-queue:
+			if !ok {
+				flush()
+				return
+			}
+			batch = append(batch, line)
+			if len(batch) >= debugWriteBatch {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+
+func (d *debugStore) writeBatch(lines [][]byte) {
+	f, err := os.OpenFile(d.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	for _, line := range lines {
+		_, _ = w.Write(line)
+	}
+	_ = w.Flush()
+}
+
+func (d *debugStore) close() {
+	d.writerOnce.Do(func() {
+		d.queue = make(chan []byte, debugWriteQueueSize)
+		d.done = make(chan struct{})
+		go d.writeLoop(d.queue)
+	})
+	d.closeOnce.Do(func() {
+		d.queueMu.Lock()
+		d.closed = true
+		close(d.queue)
+		d.queueMu.Unlock()
+		<-d.done
+	})
+}
+
+func (d *debugStore) droppedCount() uint64 {
+	return d.dropped.Load()
+}
+
 func (d *debugStore) list() []debugRecord {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	o := append([]debugRecord(nil), d.records...)
-	for i, j := 0, len(o)-1; i < j; i, j = i+1, j-1 {
-		o[i], o[j] = o[j], o[i]
+	o := make([]debugRecord, 0, len(d.entries))
+	for i := len(d.entries) - 1; i >= 0; i-- {
+		o = append(o, d.entries[i].rec)
 	}
 	return o
 }
 func (d *debugStore) get(id string) (debugRecord, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	for _, r := range d.records {
-		if r.ID == id {
-			return r, true
+	for _, e := range d.entries {
+		if e.rec.ID == id {
+			return e.rec, true
 		}
 	}
 	return debugRecord{}, false
@@ -198,8 +342,7 @@ func (s *Server) debugMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		logLevel := currentSettings().LogLevel
-		if logLevel == "silent" || debugLevelRank(logLevel) > debugLevelRank("debug") {
+		if currentLogLevelRank() > debugLevelRank("debug") {
 			next.ServeHTTP(w, r)
 			return
 		}

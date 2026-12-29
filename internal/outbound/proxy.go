@@ -19,6 +19,11 @@ import (
 
 const EnvProxy = "M365_OUTBOUND_PROXY"
 
+// UploadClientTimeout bounds attachment upload requests, which are ordinary
+// request/response exchanges rather than streams. Streaming callers must keep
+// using HTTPClient, which intentionally has no fixed Timeout.
+const UploadClientTimeout = 5 * time.Minute
+
 type Clients struct {
 	HTTP      *http.Client
 	WebSocket *websocket.Dialer
@@ -38,6 +43,7 @@ func directClients() *Clients {
 		Proxy:                 nil,
 		DialContext:           dialContextDirect,
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -48,8 +54,11 @@ func directClients() *Clients {
 		HTTP: &http.Client{Transport: t},
 		WebSocket: &websocket.Dialer{
 			HandshakeTimeout: 20 * time.Second,
-			ReadBufferSize:   256 * 1024,
-			WriteBufferSize:  16 * 1024,
+			// gorilla only uses this to size the bufio.Reader; frames larger than
+			// the buffer are streamed through readRemaining, and no ReadLimit is
+			// set, so 64KB costs nothing beyond a few extra reads on big frames.
+			ReadBufferSize:  64 * 1024,
+			WriteBufferSize: 16 * 1024,
 			NetDialContext:   t.DialContext,
 			TLSClientConfig:  wsTLSConf,
 		},
@@ -145,6 +154,18 @@ func HTTPClient() *http.Client {
 		return p.HTTPClient()
 	}
 	return c
+}
+// UploadHTTPClient returns a client for bounded, non-streaming upload requests.
+// It shares the transport (and therefore proxy and pool settings) with
+// HTTPClient but adds a deadline, so a stalled upload cannot hang forever.
+func UploadHTTPClient() *http.Client {
+	c := HTTPClient()
+	return &http.Client{
+		Transport:     c.Transport,
+		CheckRedirect: c.CheckRedirect,
+		Jar:           c.Jar,
+		Timeout:       UploadClientTimeout,
+	}
 }
 func WebSocketDialer() *websocket.Dialer {
 	clientsMu.RLock()

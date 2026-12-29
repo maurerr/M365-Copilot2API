@@ -2,10 +2,15 @@ package mcp
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,49 +21,140 @@ type ToolProvider interface {
 	CallTool(ctx context.Context, name string, arguments map[string]any) (CallResult, error)
 }
 
-// GlobalToolRegistry holds the globally registered tools that are available
-// to all MCP sessions, not just the session that created them.
-var GlobalToolRegistry = &toolRegistry{tools: []Tool{}}
+// GlobalToolRegistry holds the registered tools, bucketed per tenant so a tool
+// declared by one tenant is never visible to another one.
+var GlobalToolRegistry = &toolRegistry{buckets: map[string]*toolBucket{}}
+
+// toolBucketTTL is the sliding window after which a tenant's tools are dropped.
+// Clients only redeclare tools when they send a request, so a long conversation
+// or an idle stretch between turns must not make an actively used bucket
+// disappear: reading or merging a bucket pushes its deadline forward, and only
+// a bucket with no access at all for a full window is swept. Six hours covers a
+// long working session plus lunch and a few context switches, while still
+// bounding memory for tenants that are gone for good.
+var toolBucketTTL = 6 * time.Hour
+
+const maxToolsPerTenant = 512
+
+type toolBucket struct {
+	tools      []Tool
+	lastActive time.Time
+}
 
 type toolRegistry struct {
-	mu    sync.RWMutex
-	tools []Tool
+	mu      sync.RWMutex
+	buckets map[string]*toolBucket
 }
 
-// RegisterTools adds tools to the global registry.
-func (r *toolRegistry) RegisterTools(tools []Tool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.tools = append([]Tool(nil), tools...)
-}
-
-// MergeTools adds tools that are not already in the registry by name.
-func (r *toolRegistry) MergeTools(tools []Tool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	existing := make(map[string]bool, len(r.tools))
-	for _, t := range r.tools {
-		existing[t.Name] = true
-	}
-	for _, t := range tools {
-		if !existing[t.Name] {
-			r.tools = append(r.tools, t)
+func (r *toolRegistry) sweepLocked(now time.Time) {
+	for tenant, b := range r.buckets {
+		if now.Sub(b.lastActive) > toolBucketTTL {
+			delete(r.buckets, tenant)
 		}
 	}
 }
 
-// ListTools returns the currently registered tools.
-func (r *toolRegistry) ListTools() []Tool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return append([]Tool(nil), r.tools...)
+func (r *toolRegistry) merge(tenant string, tools []Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	r.sweepLocked(now)
+	b := r.buckets[tenant]
+	if b == nil {
+		b = &toolBucket{}
+		r.buckets[tenant] = b
+	}
+	existing := make(map[string]bool, len(b.tools))
+	for _, t := range b.tools {
+		existing[t.Name] = true
+	}
+	for _, t := range tools {
+		if !existing[t.Name] {
+			b.tools = append(b.tools, t)
+			existing[t.Name] = true
+		}
+	}
+	if len(b.tools) > maxToolsPerTenant {
+		b.tools = append([]Tool(nil), b.tools[len(b.tools)-maxToolsPerTenant:]...)
+	}
+	b.lastActive = now
 }
 
-// ClearTools clears all tools from the global registry.
+func (r *toolRegistry) list(tenant string) []Tool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	r.sweepLocked(now)
+	b := r.buckets[tenant]
+	if b == nil {
+		return nil
+	}
+	b.lastActive = now
+	return append([]Tool(nil), b.tools...)
+}
+
+// RegisterTools replaces the unscoped tools.
+func (r *toolRegistry) RegisterTools(tools []Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buckets[""] = &toolBucket{tools: append([]Tool(nil), tools...), lastActive: time.Now()}
+}
+
+// MergeTools adds tools that are not already in the unscoped bucket by name.
+func (r *toolRegistry) MergeTools(tools []Tool) { r.merge("", tools) }
+
+// MergeToolsForTenant adds tools to a single tenant's bucket.
+func (r *toolRegistry) MergeToolsForTenant(tenant string, tools []Tool) {
+	r.merge(tenant, tools)
+}
+
+// ListTools returns the unscoped tools.
+func (r *toolRegistry) ListTools() []Tool { return r.list("") }
+
+// ListToolsForTenant returns only the tools declared by that tenant.
+func (r *toolRegistry) ListToolsForTenant(tenant string) []Tool { return r.list(tenant) }
+
+// resolveTools returns only the tenant's own tools. A missing tenant bucket is
+// empty, never a fallback to the unscoped bucket: inheriting it would expose one
+// tenant's tools to another.
+func (r *toolRegistry) resolveTools(tenant string) []Tool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	r.sweepLocked(now)
+	b, ok := r.buckets[tenant]
+	if !ok || b == nil {
+		return nil
+	}
+	b.lastActive = now
+	return append([]Tool(nil), b.tools...)
+}
+
+// ClearTools clears every bucket.
 func (r *toolRegistry) ClearTools() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.tools = []Tool{}
+	r.buckets = map[string]*toolBucket{}
+}
+
+// ClearToolsForTenant clears a single tenant's bucket.
+func (r *toolRegistry) ClearToolsForTenant(tenant string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.buckets, tenant)
+}
+
+// TenantResolver is injected by the web package to map a request to its tenant.
+// When nil, the ?tenant= query parameter is used. Once a resolver is injected it
+// is authoritative: the query parameter is ignored so a caller cannot point a
+// request at somebody else's tenant.
+var TenantResolver func(r *http.Request) string
+
+func tenantFromRequest(r *http.Request) string {
+	if TenantResolver != nil {
+		return strings.TrimSpace(TenantResolver(r))
+	}
+	return strings.TrimSpace(r.URL.Query().Get("tenant"))
 }
 
 // GlobalRegistry is a global registry of MCP sessions, keyed by session ID.
@@ -76,7 +172,7 @@ func HandleToolsList(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	tools := GlobalToolRegistry.ListTools()
+	tools := GlobalToolRegistry.resolveTools(tenantFromRequest(r))
 	if tools == nil {
 		tools = []Tool{}
 	}
@@ -91,6 +187,8 @@ type sessionRegistry struct {
 
 type session struct {
 	id         string
+	tenant     string
+	authToken  string
 	providerMu sync.RWMutex
 	provider   ToolProvider
 	created    time.Time
@@ -98,17 +196,46 @@ type session struct {
 	done       chan struct{}
 }
 
+// newSessionID returns an unguessable session identifier. A Unix timestamp would
+// let anyone who learns one ID compute all the others and inject JSON-RPC into
+// somebody else's SSE stream.
+func newSessionID() string {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return ""
+	}
+	return "mcp-" + hex.EncodeToString(buf)
+}
+
 // RegisterSession creates a new MCP session with the given tool provider and returns the session ID.
 func (r *sessionRegistry) RegisterSession(provider ToolProvider) string {
+	return r.RegisterSessionForTenant("", provider)
+}
+
+// RegisterSessionForTenant creates a session bound to a tenant so tools/list
+// only exposes that tenant's tools.
+func (r *sessionRegistry) RegisterSessionForTenant(tenant string, provider ToolProvider) string {
+	return r.RegisterSessionForTenantToken(tenant, "", provider)
+}
+
+// RegisterSessionForTenantToken creates a session that remembers the opaque
+// tenant token presented on the SSE request, so HandleMessage can prove that a
+// caller without an API key is allowed to use this session.
+func (r *sessionRegistry) RegisterSessionForTenantToken(tenant, authToken string, provider ToolProvider) string {
+	id := newSessionID()
+	if id == "" {
+		return ""
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	id := fmt.Sprintf("mcp-%d", time.Now().UnixNano())
 	r.sessions[id] = &session{
-		id:       id,
-		provider: provider,
-		created:  time.Now(),
-		msgCh:    make(chan json.RawMessage, 64),
-		done:     make(chan struct{}),
+		id:        id,
+		tenant:    tenant,
+		authToken: authToken,
+		provider:  provider,
+		created:   time.Now(),
+		msgCh:     make(chan json.RawMessage, 64),
+		done:      make(chan struct{}),
 	}
 	return id
 }
@@ -136,22 +263,42 @@ func HandleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	// Create a new session before committing the SSE stream, so a random-source
+	// failure is a normal HTTP error instead of a half-open event stream.
+	token := strings.TrimSpace(r.URL.Query().Get("mcp_token"))
+	tenant := tenantFromRequest(r)
+	// A token that resolves to no tenant proves nothing. Remembering it would
+	// let the session be used without any API key just by echoing the garbage.
+	authToken := token
+	if authToken != "" && tenant == "" {
+		authToken = ""
+	}
+	sessionID := GlobalRegistry.RegisterSessionForTenantToken(tenant, authToken, nil)
+	if sessionID == "" {
+		http.Error(w, "could not create session", http.StatusInternalServerError)
+		return
+	}
+	sess := GlobalRegistry.getSession(sessionID)
+	defer GlobalRegistry.UnregisterSession(sessionID)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	// Create a new session
-	sessionID := GlobalRegistry.RegisterSession(nil)
-	sess := GlobalRegistry.getSession(sessionID)
-	defer GlobalRegistry.UnregisterSession(sessionID)
-
 	absPath := "/v1/mcp/message"
+	scheme := "http"
 	if r.TLS != nil {
-		fmt.Fprintf(w, "event: endpoint\ndata: https://%s%s?sessionId=%s\n\n", r.Host, absPath, sessionID)
-	} else {
-		fmt.Fprintf(w, "event: endpoint\ndata: http://%s%s?sessionId=%s\n\n", r.Host, absPath, sessionID)
+		scheme = "https"
 	}
+	endpoint := fmt.Sprintf("%s://%s%s?sessionId=%s", scheme, r.Host, absPath, url.QueryEscape(sessionID))
+	// The upstream callback carries no API key, so it proves ownership with the
+	// same opaque tenant token that was presented on the SSE request.
+	if authToken != "" {
+		endpoint += "&mcp_token=" + url.QueryEscape(authToken)
+	}
+	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", endpoint)
 	flusher.Flush()
 
 	ctx := r.Context()
@@ -169,6 +316,27 @@ func HandleSSE(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// authorizeSession proves that the caller owns the session. Upstream callbacks
+// carry no API key, so they present the same opaque mcp_token that opened the
+// SSE stream; API clients may instead authenticate with their API key and must
+// resolve to the session's tenant.
+func authorizeSession(r *http.Request, sess *session) bool {
+	if sess == nil {
+		return false
+	}
+	token := strings.TrimSpace(r.URL.Query().Get("mcp_token"))
+	if token != "" && sess.authToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(sess.authToken)) == 1 {
+		return true
+	}
+	if APIKeyValidator != nil && APIKeyValidator(r) {
+		if TenantResolver == nil {
+			return false
+		}
+		return strings.TrimSpace(TenantResolver(r)) == sess.tenant
+	}
+	return false
 }
 
 // HandleMessage handles MCP JSON-RPC messages. Mount at /v1/mcp/message.
@@ -189,6 +357,11 @@ func HandleMessage(w http.ResponseWriter, r *http.Request) {
 	sess := GlobalRegistry.getSession(sessionID)
 	if sess == nil {
 		json.NewEncoder(w).Encode(newRPCError(nil, -32000, "session not found"))
+		return
+	}
+	if !authorizeSession(r, sess) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(newRPCError(nil, -32001, "not authorized for this session"))
 		return
 	}
 
@@ -270,7 +443,7 @@ func handleRPC(ctx context.Context, sess *session, req *jsonRPCRequest) *jsonRPC
 			}
 		}
 		if len(tools) == 0 {
-			tools = GlobalToolRegistry.ListTools()
+			tools = GlobalToolRegistry.resolveTools(sess.tenant)
 		}
 		if tools == nil {
 			tools = []Tool{}
